@@ -1,0 +1,271 @@
+--- a/crates/symphony/src/tokens.rs
++++ b/crates/symphony/src/tokens.rs
+@@ -30,8 +30,8 @@
+ /// The tokens of one output, counted into the events that carry their first byte.
+ #[derive(Clone, Debug, Default)]
+ pub struct Ledger {
+-    /// Absolute offsets at which tokens not yet counted start, in order.
+-    starts: VecDeque<usize>,
++    /// Absolute offsets and ids of tokens not yet counted, in order.
++    starts: VecDeque<(usize, u32)>,
+     /// Bytes of output received so far.
+     received: usize,
+     /// Bytes of output emitted so far.
+@@ -65,9 +65,17 @@
+         }
+         for span in spans {
+             if !span.continued {
+-                self.starts.push_back(at + span.start);
++                self.starts.push_back((at + span.start, span.token_id));
+             }
+         }
++    }
++
++    /// Only a complete, aligned token is a control marker. Text made up of
++    /// several ordinary tokens can have exactly the same spelling.
++    pub(crate) fn next_token_id(&self, bytes: usize) -> Option<u32> {
++        let &(start, id) = self.starts.front()?;
++        let end = self.starts.get(1).map_or(self.received, |&(next, _)| next);
++        (start == self.emitted && end - start == bytes).then_some(id)
+     }
+
+     /// The output has ended: the tokens still queued had no bytes to follow them, and are reported
+@@ -103,7 +111,7 @@
+             return;
+         }
+         let mut count = 0;
+-        while self.starts.front().is_some_and(|&start| start < end) {
++        while self.starts.front().is_some_and(|&(start, _)| start < end) {
+             self.starts.pop_front();
+             count += 1;
+         }
+--- a/crates/symphony/src/engine.rs
++++ b/crates/symphony/src/engine.rs
+@@ -82,6 +82,8 @@
+     /// settling a call's id costs the same wherever the call stands in the turn.
+     given_ids: HashSet<String>,
+     tokens: Ledger,
++    /// The actual token that moved this choice from reasoning into its current answer.
++    answer_closer: Option<u32>,
+     reasoning_tokens: u32,
+     stage: Stage,
+     /// Whether the turn's start row or generated opener still awaits its first piece.
+@@ -589,6 +591,7 @@
+             ids,
+             given_ids: HashSet::new(),
+             tokens: Ledger::new(),
++            answer_closer: None,
+             reasoning_tokens: 0,
+             stage: Stage::Fresh,
+             at_turn_start,
+@@ -1532,7 +1535,17 @@
+             self.text(Cow::Owned(text), out);
+             return;
+         }
+-        if self.format.ignored(index) {
++        // Account for the wrapper in the token ledger but keep the same
++        // content stay. In particular, never turn the closer into a stop.
++        let repeated = self.answer_closer.is_some_and(|id| {
++            self.format.repeated_closer == Some(index)
++                && self.emits() == Emits::Content
++                && self
++                    .tokens
++                    .next_token_id(self.format.terminal_text(index).len())
++                    == Some(id)
++        });
++        if self.format.ignored(index) || repeated {
+             // A tag a wrapping stay was reading ends at the marker: its bytes came before.
+             if self.stay.tag.is_some() {
+                 self.release_held_tag(out);
+@@ -1697,6 +1710,17 @@
+         } else {
+             self.end_stay(out);
+         }
++        // Arm recovery only on a generated, single-token closer. A prompt
++        // ending outside reasoning or a literal closing tag is insufficient.
++        self.answer_closer = if self.format.repeated_closer == Some(index)
++            && self.emits() == Emits::Reasoning
++            && self.format.emits(next) == Emits::Content
++            && !self.format.shown(index)
++        {
++            self.tokens.next_token_id(terminal.len())
++        } else {
++            None
++        };
+         let taken =
+             self.emits() == Emits::Arguments && self.close_call(Closed::Marker, &terminal, out);
+         let shown = !taken && shows;
+--- a/crates/symphony/src/format.rs
++++ b/crates/symphony/src/format.rs
+@@ -397,6 +397,8 @@
+ pub struct Format {
+     name: String,
+     terminals: Vec<Terminal>,
++    /// Parser-only. Repeated emissions of the token that ended reasoning are framing.
++    pub(crate) repeated_closer: Option<usize>,
+     /// The terminals' texts as the engine's scanner takes them ([`Self::terminal_texts`]), built
+     /// once here and shared by every scanner the format makes, so that a request copies nothing.
+     scanner_markers: Arc<[String]>,
+@@ -560,6 +562,7 @@
+         Self {
+             name: name.into(),
+             terminals: Vec::new(),
++            repeated_closer: None,
+             scanner_markers: Arc::from([]),
+             states: Vec::new(),
+             transitions: Vec::new(),
+@@ -2128,6 +2131,11 @@
+             .unwrap_or_else(|| unknown("state", name, &self.name))
+     }
+
++    pub(crate) fn with_repeated_closer(mut self, name: &str) -> Self {
++        self.repeated_closer = Some(self.terminal_named(name));
++        self
++    }
++
+     fn terminal_named(&self, name: &str) -> usize {
+         self.terminals
+             .iter()
+--- a/crates/symphony/src/formats/qwen3.rs
++++ b/crates/symphony/src/formats/qwen3.rs
+@@ -62,6 +62,11 @@
+     if matches!(syntax, CallSyntax::Tagged(_, Placement::Direct)) {
+         return format.with_layout(super::calls_layout(""));
+     }
++    let format = if name == "qwen3" {
++        format.with_repeated_closer("think_close")
++    } else {
++        format
++    };
+     format.with_layout(super::thought_layout("</think>", "\n\n", "\n"))
+ }
+
+@@ -570,6 +575,128 @@
+             "a marker inside a code fence is a marker to this layer (bellwether #16 judges the policy)"
+         );
+         assert_eq!(bytes(&events), fenced);
++    }
++
++    fn marked_turn(format: Format, pieces: &[&[(u32, &str)]], json: bool) -> Vec<Event<'static>> {
++        let parser = engine(format, Declared::default());
++        let mut parser = if json {
++            parser.reads_json_answer()
++        } else {
++            parser
++        };
++        let mut out = Events::new();
++        parser
++            .feed(
++                Input::Prompt {
++                    token_ids: &[],
++                    text: "<|im_start|>assistant\n<think>\n",
++                },
++                &mut out,
++            )
++            .expect("prompt");
++        let mut events = out.into_owned().drain();
++        for piece in pieces {
++            let ids: Vec<_> = piece.iter().map(|(id, _)| *id).collect();
++            let words: Vec<_> = piece.iter().map(|(_, text)| *text).collect();
++            let mut spans = spans_of(&words);
++            for (span, id) in spans.iter_mut().zip(&ids) {
++                span.token_id = *id;
++            }
++            let text = words.concat();
++            let mut delta = Events::new();
++            parser
++                .feed(
++                    Input::Delta {
++                        token_ids: &ids,
++                        text: &text,
++                        spans: &spans,
++                    },
++                    &mut delta,
++                )
++                .expect("delta");
++            events.extend(delta.into_owned().drain());
++        }
++        let mut end = Events::new();
++        parser
++            .feed(
++                Input::End {
++                    finish: EngineFinish::Stop,
++                },
++                &mut end,
++            )
++            .expect("finish");
++        events.extend(end.into_owned().drain());
++        events
++    }
++
++    #[test]
++    fn qwen3_repeated_closer_is_one_wrapper_and_never_a_second_reasoning_end() {
++        let words = [
++            (2, "plan"),
++            (9, "</think>"),
++            (5, "left\n"),
++            (9, "</think>"),
++            (6, "right"),
++        ];
++        for syntax in [
++            CallSyntax::Json,
++            CallSyntax::Tagged(Spelling::Json, Placement::OwnLine),
++        ] {
++            for cut in 0..=words.len() {
++                let events = marked_turn(
++                    qwen3(syntax).without_calls(),
++                    &[&words[..cut], &words[cut..]],
++                    false,
++                );
++                assert_eq!(bytes(&events), "plan</think>left\n</think>right");
++                assert_eq!(reasoning(&events), "plan");
++                assert_eq!(content(&events), "left\nright");
++                assert_eq!(
++                    events
++                        .iter()
++                        .filter(|e| matches!(e, Event::ReasoningEnd))
++                        .count(),
++                    1
++                );
++                assert!(!events.iter().any(|e| matches!(e, Event::Malformed { .. })));
++                assert_eq!(
++                    counted(&events).iter().filter_map(|(_, n)| *n).sum::<u32>(),
++                    5
++                );
++                assert!(matches!(
++                    events.last(),
++                    Some(Event::Finish {
++                        reason: FinishReason::Stop,
++                        reasoning_tokens: 1,
++                        ..
++                    })
++                ));
++            }
++        }
++    }
++
++    #[test]
++    fn qwen3_keeps_literal_closers_and_json_values() {
++        let format = qwen3(CallSyntax::Json);
++        let prefix = [(2, "plan"), (9, "</think>"), (5, "left")];
++        for other in [&[(11, "</"), (12, "think>")][..], &[(13, "</think>")][..]] {
++            let events = marked_turn(format.clone(), &[&prefix, other], false);
++            assert_eq!(content(&events), "left</think>");
++        }
++        let obj = [
++            (9, "</think>"),
++            (5, "{\"tag\":\""),
++            (9, "</think>"),
++            (6, "\"}"),
++        ];
++        let events = marked_turn(format.clone(), &[&obj], true);
++        assert_eq!(content(&events), "{\"tag\":\"</think>\"}");
++        let events = marked_turn(
++            format.without_reasoning(),
++            &[&prefix, &[(9, "</think>")]],
++            false,
++        );
++        assert!(content(&events).ends_with("left</think>"));
+     }
+
+     #[test]

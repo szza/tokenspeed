@@ -2993,7 +2993,10 @@ mod tests {
         let mut p = processor(None);
         register_state(&mut p, "r".to_owned(), state);
 
-        for (i, (token, expected)) in [(10, 1), (11, 2), (2, 2), (12, 2)].into_iter().enumerate() {
+        // Both closers reach the gateway. Only the tokens before the first
+        // closer belong to reasoning, and neither closer finishes the request.
+        let steps = [(10, 1), (11, 2), (2, 2), (12, 2), (2, 2), (13, 2)];
+        for (i, (token, expected)) in steps.into_iter().enumerate() {
             let input_length = i as i32 + 1;
             let committed = p
                 .commit(
@@ -3002,7 +3005,10 @@ mod tests {
                     &result(&[token], &[1]),
                 )
                 .unwrap();
-            assert_eq!(committed.outputs[0].reasoning_tokens, expected);
+            let output = &committed.outputs[0];
+            assert_eq!(output.reasoning_tokens, expected);
+            assert_eq!(output.output_ids, [token]);
+            assert!(output.finish_reason.is_none());
         }
     }
 

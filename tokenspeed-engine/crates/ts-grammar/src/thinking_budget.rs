@@ -225,6 +225,23 @@ mod tests {
     }
 
     #[test]
+    fn a_repeated_closer_in_content_does_not_change_the_budget_or_stop_generation() {
+        let mut matcher = Matcher::thinking_budget(CLOSE, &[], 1).unwrap();
+        assert!(matcher.accept_token(5));
+        assert_eq!(allowed(&mut matcher), [CLOSE]);
+        for token in [CLOSE, 6, CLOSE, 7] {
+            assert!(matcher.accept_token(token));
+            assert_eq!(allowed(&mut matcher), everything());
+            assert!(!matcher.is_terminated());
+        }
+        // Rejecting a speculative suffix must keep the original close latched.
+        matcher.rollback(2).unwrap();
+        assert_eq!(allowed(&mut matcher), everything());
+        matcher.rollback(2).unwrap();
+        assert_eq!(allowed(&mut matcher), [CLOSE]);
+    }
+
+    #[test]
     fn an_implicit_closer_ends_the_block_but_is_never_forced() {
         // DeepSeek V4.1 may go straight from thinking into a tool block; its
         // opener can be several tokens. What follows is not counted or bounded.
